@@ -1,0 +1,378 @@
+name: CI/CD Pipeline
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main]
+  release:
+    types: [published]
+
+env:
+  NODE_VERSION: "18"
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+
+jobs:
+  # Job 1: Code Quality and Security
+  quality:
+    name: Code Quality & Security
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: "npm"
+
+      - name: Install dependencies
+        run: |
+          cd line-bot-vercel && npm ci
+          cd ../mcp-server-supabase && npm ci
+          cd ../db-migrations && npm ci
+
+      - name: Run ESLint
+        run: |
+          cd line-bot-vercel && npm run lint
+          cd ../mcp-server-supabase && npm run lint
+
+      - name: Run Prettier check
+        run: |
+          cd line-bot-vercel && npm run format:check
+          cd ../mcp-server-supabase && npm run format:check
+
+      - name: Security audit
+        run: |
+          cd line-bot-vercel && npm audit --audit-level moderate
+          cd ../mcp-server-supabase && npm audit --audit-level moderate
+
+      - name: Run Trivy vulnerability scanner
+        uses: aquasecurity/trivy-action@master
+        with:
+          scan-type: "fs"
+          scan-ref: "."
+          format: "sarif"
+          output: "trivy-results.sarif"
+
+      - name: Upload Trivy scan results
+        uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: "trivy-results.sarif"
+
+  # Job 2: Build and Test
+  build-test:
+    name: Build & Test
+    runs-on: ubuntu-latest
+    needs: quality
+    strategy:
+      matrix:
+        project: [line-bot-vercel, mcp-server-supabase]
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: "npm"
+
+      - name: Install dependencies
+        run: |
+          cd ${{ matrix.project }}
+          npm ci
+
+      - name: Run TypeScript compilation
+        run: |
+          cd ${{ matrix.project }}
+          npm run build
+
+      - name: Run unit tests
+        run: |
+          cd ${{ matrix.project }}
+          npm test -- --coverage
+
+      - name: Run integration tests
+        run: |
+          cd ${{ matrix.project }}
+          npm run test:integration
+
+      - name: Run security tests
+        run: |
+          cd ${{ matrix.project }}
+          npm run test:security
+
+      - name: Upload coverage reports
+        uses: codecov/codecov-action@v3
+        with:
+          file: ./${{ matrix.project }}/coverage/lcov.info
+          flags: ${{ matrix.project }}
+
+  # Job 3: Database Tests
+  database-test:
+    name: Database Tests
+    runs-on: ubuntu-latest
+    needs: quality
+    services:
+      postgres:
+        image: postgres:15
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: test_db
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5432:5432
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: "npm"
+
+      - name: Install dependencies
+        run: |
+          cd db-migrations
+          npm ci
+
+      - name: Run database migrations
+        run: |
+          cd db-migrations
+          npm run migrate
+
+      - name: Run database tests
+        run: |
+          cd db-migrations
+          npm run test
+
+      - name: Validate database schema
+        run: |
+          cd db-migrations
+          npm run validate
+
+  # Job 4: Build Docker Images
+  build-docker:
+    name: Build Docker Images
+    runs-on: ubuntu-latest
+    needs: [build-test, database-test]
+    if: github.event_name == 'push' || github.event_name == 'release'
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}/mcp-server
+          tags: |
+            type=ref,event=branch
+            type=ref,event=pr
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha
+
+      - name: Build and push MCP Server image
+        uses: docker/build-push-action@v5
+        with:
+          context: ./mcp-server-supabase
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  # Job 5: Deploy to Staging
+  deploy-staging:
+    name: Deploy to Staging
+    runs-on: ubuntu-latest
+    needs: [build-docker]
+    if: github.ref == 'refs/heads/develop'
+    environment: staging
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Deploy MCP Server to staging
+        run: |
+          cd mcp-server-supabase
+          chmod +x scripts/deploy.sh
+          ./scripts/deploy.sh deploy
+        env:
+          DEPLOYMENT_TARGET: ${{ secrets.STAGING_DEPLOYMENT_TARGET }}
+          SUPABASE_URL: ${{ secrets.STAGING_SUPABASE_URL }}
+          SUPABASE_ANON_KEY: ${{ secrets.STAGING_SUPABASE_ANON_KEY }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.STAGING_SUPABASE_SERVICE_ROLE_KEY }}
+          MCP_AUTH_TOKEN: ${{ secrets.STAGING_MCP_AUTH_TOKEN }}
+
+      - name: Deploy LINE Bot to Vercel staging
+        run: |
+          cd line-bot-vercel
+          chmod +x scripts/deploy.sh
+          ./scripts/deploy.sh deploy
+        env:
+          ENVIRONMENT: staging
+          LINE_CHANNEL_ACCESS_TOKEN: ${{ secrets.STAGING_LINE_CHANNEL_ACCESS_TOKEN }}
+          LINE_CHANNEL_SECRET: ${{ secrets.STAGING_LINE_CHANNEL_SECRET }}
+          OPENAI_API_KEY: ${{ secrets.STAGING_OPENAI_API_KEY }}
+          MCP_SERVER_URL: ${{ secrets.STAGING_MCP_SERVER_URL }}
+          MCP_AUTH_TOKEN: ${{ secrets.STAGING_MCP_AUTH_TOKEN }}
+
+      - name: Run staging tests
+        run: |
+          npm run test:staging
+
+  # Job 6: Deploy to Production
+  deploy-production:
+    name: Deploy to Production
+    runs-on: ubuntu-latest
+    needs: [deploy-staging]
+    if: github.ref == 'refs/heads/main'
+    environment: production
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Deploy MCP Server to production
+        run: |
+          cd mcp-server-supabase
+          chmod +x scripts/deploy.sh
+          ./scripts/deploy.sh deploy
+        env:
+          DEPLOYMENT_TARGET: ${{ secrets.PRODUCTION_DEPLOYMENT_TARGET }}
+          SUPABASE_URL: ${{ secrets.PRODUCTION_SUPABASE_URL }}
+          SUPABASE_ANON_KEY: ${{ secrets.PRODUCTION_SUPABASE_ANON_KEY }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.PRODUCTION_SUPABASE_SERVICE_ROLE_KEY }}
+          MCP_AUTH_TOKEN: ${{ secrets.PRODUCTION_MCP_AUTH_TOKEN }}
+
+      - name: Deploy LINE Bot to Vercel production
+        run: |
+          cd line-bot-vercel
+          chmod +x scripts/deploy.sh
+          ./scripts/deploy.sh deploy
+        env:
+          ENVIRONMENT: production
+          LINE_CHANNEL_ACCESS_TOKEN: ${{ secrets.PRODUCTION_LINE_CHANNEL_ACCESS_TOKEN }}
+          LINE_CHANNEL_SECRET: ${{ secrets.PRODUCTION_LINE_CHANNEL_SECRET }}
+          OPENAI_API_KEY: ${{ secrets.PRODUCTION_OPENAI_API_KEY }}
+          MCP_SERVER_URL: ${{ secrets.PRODUCTION_MCP_SERVER_URL }}
+          MCP_AUTH_TOKEN: ${{ secrets.PRODUCTION_MCP_AUTH_TOKEN }}
+
+      - name: Run production health checks
+        run: |
+          npm run health:check
+
+      - name: Notify deployment success
+        uses: 8398a7/action-slack@v3
+        if: success()
+        with:
+          status: success
+          text: "Production deployment successful! 🚀"
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+
+  # Job 7: Security Scan
+  security-scan:
+    name: Security Scan
+    runs-on: ubuntu-latest
+    needs: [build-test]
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Run OWASP ZAP baseline scan
+        uses: zaproxy/action-baseline@v0.7.0
+        with:
+          target: "https://your-staging-url.com"
+          rules_file_name: ".zap/rules.tsv"
+          cmd_options: "-a"
+
+      - name: Upload ZAP results
+        uses: actions/upload-artifact@v3
+        with:
+          name: zap-results
+          path: zap-results.json
+
+  # Job 8: Performance Tests
+  performance-test:
+    name: Performance Tests
+    runs-on: ubuntu-latest
+    needs: [deploy-staging]
+    if: github.ref == 'refs/heads/develop'
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: "npm"
+
+      - name: Install dependencies
+        run: |
+          cd line-bot-vercel && npm ci
+          cd ../mcp-server-supabase && npm ci
+
+      - name: Run performance tests
+        run: |
+          cd line-bot-vercel && npm run test:performance
+          cd ../mcp-server-supabase && npm run test:performance
+
+      - name: Run load tests
+        run: |
+          npm run test:load
+
+  # Job 9: Dependency Updates
+  dependency-updates:
+    name: Dependency Updates
+    runs-on: ubuntu-latest
+    if: github.event_name == 'schedule'
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: "npm"
+
+      - name: Update dependencies
+        run: |
+          cd line-bot-vercel && npm update
+          cd ../mcp-server-supabase && npm update
+          cd ../db-migrations && npm update
+
+      - name: Create pull request
+        uses: peter-evans/create-pull-request@v5
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          commit-message: "chore: update dependencies"
+          title: "Automated dependency updates"
+          body: |
+            This PR contains automated dependency updates.
+
+            Please review the changes and test thoroughly before merging.
+          branch: dependency-updates
+          delete-branch: true

@@ -1,0 +1,41 @@
+{
+  "name": "scooter-diagnosis-db-migrations",
+  "version": "1.0.0",
+  "description": "Database migrations and seed data for scooter diagnosis system",
+  "main": "index.js",
+  "scripts": {
+    "migrate": "node scripts/migrate.js",
+    "seed": "node scripts/seed.js",
+    "reset": "node scripts/reset.js",
+    "generate-erd": "node scripts/generate-erd.js",
+    "validate": "node scripts/validate.js",
+    "lint": "eslint scripts/**/*.js",
+    "format": "prettier --write scripts/**/*.js"
+  },
+  "dependencies": {
+    "@supabase/supabase-js": "^2.38.4",
+    "pg": "^8.11.3",
+    "dotenv": "^16.3.1",
+    "commander": "^11.1.0",
+    "chalk": "^4.1.2"
+  },
+  "devDependencies": {
+    "@types/pg": "^8.10.9",
+    "@types/node": "^20.10.0",
+    "eslint": "^8.54.0",
+    "prettier": "^3.1.0",
+    "typescript": "^5.3.2"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "keywords": [
+    "database",
+    "migrations",
+    "supabase",
+    "scooter-diagnosis",
+    "postgresql"
+  ],
+  "author": "Scooter Diagnosis Team",
+  "license": "MIT"
+}
